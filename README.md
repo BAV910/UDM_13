@@ -83,7 +83,6 @@ UDM_13/
 
 | 6 | Nguyễn Mạnh Tường | tuongramos | 086205008776 | 
 
-Phân công chi tiết xem trong báo cáo ở thư mục `DOCX/`.
 
 ## 7. Tiến độ thực hiện
 

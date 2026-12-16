@@ -42,22 +42,13 @@ Client và Server là **hai chương trình (tiến trình) riêng biệt**, gia
 
 **Server log**: ghi thời gian, kết nối, ngắt kết nối, lỗi và thao tác chính (không ghi dữ liệu bí mật).
 
-## 4. Công nghệ sử dụng
 
-| Công nghệ | Vai trò |
-|---|---|
-| C# | Ngôn ngữ lập trình chính |
-| Windows Forms | Giao diện người dùng (Client) |
-| TCP socket (`System.Net.Sockets`) | Giao tiếp mạng Client – Server |
-| `System.Text.Json` | Mã hóa message (header JSON) |
-| `System.Security.Cryptography` | Tính SHA-256 kiểm tra toàn vẹn |
-| GitHub | Quản lý mã nguồn và làm việc nhóm |
 
-## 5. Kiến trúc và protocol
+## 4. Kiến trúc và protocol
 
 
 
-## 6. Cấu trúc dự án
+## 5. Cấu trúc dự án
 
 ```
 UDM_13/
@@ -76,7 +67,7 @@ UDM_13/
 └── README.md
 ```
 
-## 7. Thành viên nhóm
+## 6. Thành viên nhóm
 
 | STT   |   Họ và tên   |   GitHub(username)   |   MSSV   | 
 
@@ -94,7 +85,7 @@ UDM_13/
 
 Phân công chi tiết xem trong báo cáo ở thư mục `DOCX/`.
 
-## 8. Tiến độ thực hiện
+## 7. Tiến độ thực hiện
 
 - [x] Tạo repository GitHub
 - [x] Mời thành viên tham gia repository
@@ -109,22 +100,21 @@ Phân công chi tiết xem trong báo cáo ở thư mục `DOCX/`.
 - [ ] Hoàn thiện báo cáo và slide thuyết trình
 - [ ] Quay video demo và cập nhật link
 
-## 9. Yêu cầu môi trường
+## 8. Yêu cầu môi trường
 
 
 
-## 10. Cấu hình
+## 9. Cấu hình
 
 
 
 
-## 11. Hướng dẫn chạy chương trình
+## 10. Hướng dẫn chạy chương trình
 
 
 
-## 12. Kiểm thử
+## 11. Kiểm thử
 
 
 
-## 13. Hạn chế của sản phẩm
 

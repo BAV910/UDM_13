@@ -55,24 +55,7 @@ Client và Server là **hai chương trình (tiến trình) riêng biệt**, gia
 
 ## 5. Kiến trúc và protocol
 
-**Mô hình**: Client – Server qua TCP. Server xử lý nhiều Client cùng lúc (mỗi Client một tác vụ riêng). IP, port và các tham số mạng được đọc từ file cấu hình, không hard-code.
 
-**Cấu trúc message**: 4 byte độ dài (big-endian) + JSON header, sau đó là dữ liệu nhị phân nếu có.
-
-| Message | Hướng | Ý nghĩa |
-|---|---|---|
-| `LIST` | Client → Server | Lấy danh sách file |
-| `START {file, offset}` | Client → Server | Bắt đầu hoặc tiếp tục tải từ `offset` |
-| `PAUSE` / `RESUME` / `STOP` | Client → Server | Điều khiển phiên tải |
-| `FILE_INFO {size, sha256}` | Server → Client | Thông tin file |
-| `DATA` | Server → Client | Từng khối dữ liệu của file |
-| `VERIFY` | Hai chiều | Xác nhận kích thước/checksum khi hoàn tất |
-| `SESSION {sessionId}` | Server → Client | Mã phiên để nối lại sau khi mất kết nối |
-| `DONE` / `ERROR {code, msg}` | Server → Client | Kết thúc hoặc báo lỗi |
-
-Server kiểm tra dữ liệu nhận từ Client trước khi xử lý (tên file hợp lệ, chống path traversal, `offset` không vượt quá kích thước file, lệnh hợp lệ) và trả về `ERROR` rõ ràng khi dữ liệu không hợp lệ.
-
-Mô tả chi tiết quy trình thiết lập, duy trì và kết thúc kết nối xem trong báo cáo ở thư mục `DOCX/`.
 
 ## 6. Cấu trúc dự án
 
@@ -115,7 +98,7 @@ Phân công chi tiết xem trong báo cáo ở thư mục `DOCX/`.
 
 - [x] Tạo repository GitHub
 - [x] Mời thành viên tham gia repository
-- [ ] Phân tích yêu cầu đề tài
+- [x] Phân tích yêu cầu đề tài
 - [ ] Chốt protocol (message, port, định dạng)
 - [ ] Thiết kế giao diện WinForms
 - [ ] Xây dựng chức năng Server

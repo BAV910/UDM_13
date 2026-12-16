@@ -95,13 +95,18 @@ UDM_13/
 
 ## 7. Thành viên nhóm
 
-| STT | Họ và tên | GitHub | MSSV | 
-|---|---|---|---|---|
+| STT   |   Họ và tên   |   GitHub(username)   |   MSSV   | 
+
 | 1 | Vũ Bảo Anh | BAV910 | 070206012044 |
-| 2 | Hà Huỳnh Gia Huy | huyhhg6995-droid | _(điền)_ | 
+
+| 2 | Hà Huỳnh Gia Huy | huyhhg6995-droid | 079206036995 | 
+
 | 3 | Mai Xuân Phong | phongmx5764-pixel | 038206025764 | 
+
 | 4 | Lương Hữu Quốc | quocdh827748-creator | 082207007748 | 
+
 | 5 | Hà Anh Tú | tuha0617-eng | 067206000617 | 
+
 | 6 | Nguyễn Mạnh Tường | tuongramos | 086205008776 | 
 
 Phân công chi tiết xem trong báo cáo ở thư mục `DOCX/`.

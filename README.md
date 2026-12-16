@@ -128,9 +128,7 @@ Phân công chi tiết xem trong báo cáo ở thư mục `DOCX/`.
 
 ## 9. Yêu cầu môi trường
 
-Hệ điều hành: Windows 10/11
-Visual Studio 2022 (workload **.NET desktop development**)
-Hai chương trình có thể chạy trên cùng một máy (hai tiến trình riêng) hoặc trên hai máy trong cùng mạng
+
 
 ## 10. Cấu hình
 

@@ -10,7 +10,7 @@
 | **Giao diện** | Windows Forms (WinForms) |
 | **Mô hình** | Client – Server (TCP socket) |
 | **Repository** | UDM_13 |
-| **Video demo** | _(chưa có, cập nhật link YouTube Public/Unlisted tại đây)_ |
+| **Video demo** |  |
 
 ## 2. Giới thiệu dự án
 

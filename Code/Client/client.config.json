@@ -1,0 +1,12 @@
+{
+  "defaultServerHost": "127.0.0.1",
+  "defaultServerPort": 9000,
+  "connectTimeoutMs": 5000,
+  "recvTimeoutMs": 10000,
+  "reconnectMaxDurationSeconds": 60,
+  "reconnectIntervalSeconds": 3,
+  "fileBufferSizeBytes": 65536,
+  "progressReportIntervalMs": 150,
+  "metadataFlushIntervalBytes": 1048576,
+  "defaultDownloadDirectory": "Downloads"
+}

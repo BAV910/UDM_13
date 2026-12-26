@@ -185,9 +185,19 @@ public class DownloadManager : IDownloadManager
             CancelActiveTransferLocked();
 
             await AwaitActiveTransferSilentlyLocked().ConfigureAwait(false);
+
+            // Nếu tác vụ nền vừa kịp chuyển sang Verifying/Done/Failed trước khi nhận hủy thì không ghi đè thành Paused
+            if (!StateMachine.CanPause)
+            {
+                return;
+            }
+
             await OnPauseCoreAsync(ct).ConfigureAwait(false);
 
-            if (StateMachine.TryTransitionTo(DownloadState.Paused, out pausedArgs, "Đã tạm dừng phiên tải."))
+            long pausedOffset = ActiveMetadata?.DownloadedOffset ?? SpeedTracker.BytesDownloaded;
+            string pauseMessage = $"Đã tạm dừng phiên tải tại offset {pausedOffset:N0} bytes.";
+
+            if (StateMachine.TryTransitionTo(DownloadState.Paused, out pausedArgs, pauseMessage))
             {
                 pausedSnapshot = SpeedTracker.CreateSnapshot(DownloadState.Paused);
             }
@@ -481,9 +491,13 @@ public class DownloadManager : IDownloadManager
         }
         catch (OperationCanceledException) when (IsUserControlCancellation())
         {
-            // Người dùng bấm Pause / Stop / Dispose -> dọn dẹp nhẹ và thoát êm (lệnh gọi xử lý chuyển trạng thái)
-            await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Paused).ConfigureAwait(false);
+            // Người dùng bấm Pause / Stop / Dispose -> giải phóng luồng ghi trước;
+            // nếu là Dispose thì ghi checkpoint .meta để mở lại app vẫn Resume được (Pause/Stop sẽ xử lý chi tiết trong hook tương ứng)
             await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+            if (PendingControlAction == TransferControlAction.Dispose)
+            {
+                await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Paused).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -778,6 +792,31 @@ public class DownloadManager : IDownloadManager
         RaiseErrorOccurred(errorCode, message, preserveTempFiles);
     }
 
+    protected async Task<bool> SendControlMessageBestEffortAsync(
+        EngineProtocolMessage message,
+        CancellationToken ct = default)
+    {
+        if (!Connection.IsConnected)
+        {
+            return false;
+        }
+
+        int controlTimeoutMs = Math.Min(Config.ConnectTimeoutMs, 3000);
+        using CancellationTokenSource timeoutCts = new(TimeSpan.FromMilliseconds(controlTimeoutMs), _timeProvider);
+        using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+
+        try
+        {
+            await Connection.SendAsync(message, linkedCts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            // Best-effort: không để lỗi mạng làm treo hoặc lỗi thao tác Pause/Stop
+            return false;
+        }
+    }
+
     protected async Task DisconnectSilentlyAsync()
     {
         try
@@ -864,11 +903,46 @@ public class DownloadManager : IDownloadManager
     }
 
     /// <summary>
-    /// Hook xử lý lưu trạng thái Pause (.part/.meta & lệnh PAUSE) — sẽ hoàn thiện chi tiết ở T3.3.
+    /// Luồng Pause (T3.3):
+    /// 1. Flush và đóng FileStream của file tạm .part để giải phóng handle.
+    /// 2. Đối chiếu chính xác offset thực tế của .part trên đĩa và lưu atomic vào .meta (trạng thái Paused).
+    /// 3. Gửi lệnh PAUSE (sessionId, offset) lên Server theo cơ chế best-effort có timeout ngắn.
+    /// 4. Đóng kết nối socket phiên tải hiện tại để giải phóng tài nguyên (giữ nguyên .part và .meta).
     /// </summary>
-    protected virtual Task OnPauseCoreAsync(CancellationToken ct)
+    protected virtual async Task OnPauseCoreAsync(CancellationToken ct)
     {
-        return ReleaseActivePartStreamAsync();
+        await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+
+        DownloadMetadata? metadata = ActiveMetadata;
+        string? metaPath = ActiveMetaFilePath;
+
+        long exactOffset;
+        string sessionId;
+
+        if (metadata is not null && !string.IsNullOrWhiteSpace(metaPath))
+        {
+            exactOffset = MetadataStore.ReconcileSafeOffset(metadata);
+            metadata.DownloadedOffset = exactOffset;
+            sessionId = metadata.SessionId;
+
+            // Lưu .meta trước khi gửi lệnh mạng để đảm bảo không bao giờ mất offset nếu mạng gặp sự cố
+            await PersistMetadataAsync(metadata, metaPath, DownloadState.Paused, ct).ConfigureAwait(false);
+            SpeedTracker.Reset(metadata.RemoteFileName, exactOffset, metadata.TotalBytes);
+        }
+        else
+        {
+            exactOffset = SpeedTracker.BytesDownloaded;
+            sessionId = ActiveSessionId ?? string.Empty;
+        }
+
+        if (Connection.IsConnected && !string.IsNullOrWhiteSpace(sessionId))
+        {
+            await SendControlMessageBestEffortAsync(
+                EngineProtocolMessage.CreatePause(sessionId, exactOffset),
+                ct).ConfigureAwait(false);
+        }
+
+        await DisconnectSilentlyAsync().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -953,6 +1027,7 @@ public class DownloadManager : IDownloadManager
         try
         {
             await stream.FlushAsync().ConfigureAwait(false);
+            stream.Flush(flushToDisk: true);
         }
         catch
         {

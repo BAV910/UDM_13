@@ -24,11 +24,13 @@ public class DownloadManager : IDownloadManager
     }
 
     private readonly SemaphoreSlim _commandGate = new(1, 1);
+    private readonly TimeProvider _timeProvider;
     private CancellationTokenSource? _transferCts;
     private Task? _activeTransferTask;
     private int _disposedFlag;
     private int _pendingControlAction;
     private string? _activeSessionId;
+    private Func<ExistingFileConflictInfo, Task<ExistingFileAction>>? _activeOverwriteResolver;
 
     public DownloadManager(
         IDownloadConnection connection,
@@ -42,13 +44,14 @@ public class DownloadManager : IDownloadManager
         Config = config ?? new DownloadConfig();
         Config.Validate();
 
+        _timeProvider = timeProvider ?? TimeProvider.System;
         MetadataStore = metadataStore ?? new DownloadMetadataStore();
         FileHandler = fileHandler ?? new DownloadFileHandler(MetadataStore);
         IntegrityChecker = integrityChecker ?? new IntegrityChecker();
         StateMachine = new DownloadStateMachine(DownloadState.Idle);
         SpeedTracker = new DownloadSpeedTracker(
             reportIntervalMs: Config.ProgressReportIntervalMs,
-            timeProvider: timeProvider);
+            timeProvider: _timeProvider);
     }
 
     protected IDownloadConnection Connection { get; }
@@ -353,15 +356,511 @@ public class DownloadManager : IDownloadManager
         GC.SuppressFinalize(this);
     }
 
+    protected Func<ExistingFileConflictInfo, Task<ExistingFileAction>>? ActiveOverwriteResolver
+    {
+        get => _activeOverwriteResolver;
+        set => _activeOverwriteResolver = value;
+    }
+
+    protected TimeProvider TimeProvider => _timeProvider;
+
     /// <summary>
-    /// Hook xử lý luồng Start (GET) và nhận DATA — sẽ hoàn thiện chi tiết ở T3.2.
+    /// Luồng Start (GET) và vòng nhận DATA (T3.2):
+    /// 1. Kiểm tra tên file & trùng file đích (bắt buộc xác nhận trước khi ghi đè).
+    /// 2. Kết nối tới Server (connect timeout) và gửi lệnh START (GET).
+    /// 3. Xử lý SESSION / FILE_INFO, khởi tạo file tạm .part và .meta.
+    /// 4. Vòng nhận DATA có recv timeout từ config, ghi tuần tự vào .part, lưu .meta định kỳ.
+    /// 5. Xử lý gói ERROR và mọi lỗi ngoại lệ gọn gàng (không để unhandled exception).
     /// </summary>
-    protected virtual Task OnStartCoreAsync(
+    protected virtual async Task OnStartCoreAsync(
         DownloadRequest request,
         Func<ExistingFileConflictInfo, Task<ExistingFileAction>> resolveExistingFileAsync,
         CancellationToken ct)
     {
-        throw new NotImplementedException("Luồng Start (GET) và vòng nhận DATA sẽ được triển khai ở T3.2.");
+        ActiveMetadata = null;
+        ActiveMetaFilePath = null;
+        ActiveSessionId = null;
+        ActiveOverwriteResolver = resolveExistingFileAsync;
+
+        try
+        {
+            // Bước 1: Kiểm tra tên file an toàn và chống ghi đè file đích trước khi kết nối tải
+            string safeRemoteFileName = FileHandler.SanitizeFileName(request.RemoteFileName);
+            string initialDestination = FileHandler.BuildDestinationPath(
+                request.SaveDirectory,
+                safeRemoteFileName,
+                request.LocalFileName);
+
+            DestinationResolutionResult resolution = await FileHandler.ResolveDestinationPathAsync(
+                initialDestination,
+                resolveExistingFileAsync,
+                ct).ConfigureAwait(false);
+
+            if (!resolution.IsApproved)
+            {
+                TryTransitionStateAndNotify(
+                    DownloadState.Idle,
+                    "Đã hủy tải vì file đích đã tồn tại và người dùng chọn Hủy.");
+                return;
+            }
+
+            string finalDestination = resolution.FinalDestinationPath;
+            string tempPartPath = DownloadMetadataStore.GetTempPartPath(finalDestination);
+            string metaFilePath = DownloadMetadataStore.GetMetaFilePath(finalDestination);
+
+            // Bước 2: Kết nối tới Server có connectTimeoutMs và gửi START (GET) từ offset 0
+            if (Connection.IsConnected)
+            {
+                await DisconnectSilentlyAsync().ConfigureAwait(false);
+            }
+
+            await ConnectWithTimeoutAsync(request.ServerHost, request.ServerPort, ct).ConfigureAwait(false);
+            await Connection.SendAsync(EngineProtocolMessage.CreateStart(safeRemoteFileName, offset: 0), ct)
+                .ConfigureAwait(false);
+
+            // Bước 3: Nhận SESSION (tùy chọn) và FILE_INFO với recvTimeoutMs
+            HandshakeResult handshake = await ReceiveStartHandshakeAsync(ct).ConfigureAwait(false);
+            if (!handshake.IsSuccess || handshake.FileInfo is null)
+            {
+                await FailTransferAsync(
+                    handshake.ErrorCode,
+                    handshake.ErrorMessage,
+                    preserveTempFiles: false).ConfigureAwait(false);
+                return;
+            }
+
+            EngineProtocolMessage fileInfo = handshake.FileInfo;
+            if (fileInfo.FileSize < 0)
+            {
+                await FailTransferAsync(
+                    "INVALID_FILE_INFO",
+                    $"Kích thước file từ Server không hợp lệ: {fileInfo.FileSize} bytes.",
+                    preserveTempFiles: false).ConfigureAwait(false);
+                return;
+            }
+
+            string sessionId = handshake.SessionId;
+            ActiveSessionId = string.IsNullOrWhiteSpace(sessionId) ? null : sessionId;
+
+            DownloadMetadata metadata = new()
+            {
+                SessionId = sessionId,
+                RemoteFileName = safeRemoteFileName,
+                DestinationPath = finalDestination,
+                TempPartPath = tempPartPath,
+                TotalBytes = fileInfo.FileSize,
+                DownloadedOffset = 0,
+                ExpectedSha256 = string.IsNullOrWhiteSpace(fileInfo.Sha256) ? null : fileInfo.Sha256,
+                ServerHost = request.ServerHost,
+                ServerPort = request.ServerPort,
+                OverwriteConfirmed = resolution.OverwriteConfirmed,
+                LastState = DownloadState.Downloading,
+                UpdatedAtUtc = DateTime.UtcNow
+            };
+
+            ActiveMetadata = metadata;
+            ActiveMetaFilePath = metaFilePath;
+
+            // Khởi tạo file tạm .part tại offset 0 và lưu .meta ban đầu
+            FileStream partStream = FileHandler.OpenPartStreamForWrite(
+                tempPartPath,
+                offset: 0,
+                bufferSize: Config.FileBufferSizeBytes);
+            SetActivePartStream(partStream);
+
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Downloading, ct).ConfigureAwait(false);
+
+            SpeedTracker.Reset(safeRemoteFileName, initialBytesDownloaded: 0, totalBytes: fileInfo.FileSize);
+            TransitionStateAndNotify(
+                DownloadState.Downloading,
+                $"Đang tải '{safeRemoteFileName}' ({fileInfo.FileSize:N0} bytes)...");
+            ReportProgressBytes(0, forceEmit: true);
+
+            // Bước 4: Vòng nhận các gói DATA có recv timeout
+            await RunReceiveDataLoopAsync(metadata, metaFilePath, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (IsUserControlCancellation())
+        {
+            // Người dùng bấm Pause / Stop / Dispose -> dọn dẹp nhẹ và thoát êm (lệnh gọi xử lý chuyển trạng thái)
+            await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Paused).ConfigureAwait(false);
+            await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Hủy bằng CancellationToken bên ngoài
+            bool hasTempData = ActiveMetadata is not null && File.Exists(ActiveMetadata.TempPartPath);
+            if (hasTempData)
+            {
+                await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Failed).ConfigureAwait(false);
+            }
+
+            await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+            await DisconnectSilentlyAsync().ConfigureAwait(false);
+            TryTransitionStateAndNotify(DownloadState.Idle, "Phiên tải đã bị hủy.");
+        }
+        catch (TimeoutException ex)
+        {
+            string code = StateMachine.CurrentState == DownloadState.Connecting ? "CONNECT_OR_RECV_TIMEOUT" : "RECV_TIMEOUT";
+            await HandleConnectionInterruptionAsync(code, ex.Message, ct).ConfigureAwait(false);
+        }
+        catch (ArgumentException ex)
+        {
+            await FailTransferAsync("INVALID_REQUEST", ex.Message, preserveTempFiles: false).ConfigureAwait(false);
+        }
+        catch (IOException ex)
+        {
+            await HandleConnectionInterruptionAsync("IO_OR_NETWORK_ERROR", ex.Message, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            bool preserveTemp = ActiveMetadata is not null && File.Exists(ActiveMetadata.TempPartPath);
+            if (preserveTemp)
+            {
+                await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Failed).ConfigureAwait(false);
+            }
+
+            await FailTransferAsync("DOWNLOAD_ERROR", $"Lỗi khi tải file: {ex.Message}", preserveTemp).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Vòng nhận tuần tự các gói DATA với recv timeout từ config, ghi vào .part và lưu .meta định kỳ.
+    /// Dùng chung cho cả Start (T3.2) và Resume (T3.4).
+    /// </summary>
+    protected async Task RunReceiveDataLoopAsync(
+        DownloadMetadata metadata,
+        string metaFilePath,
+        CancellationToken ct)
+    {
+        long bytesSinceLastMetaFlush = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            EngineProtocolMessage? incoming = await ReceiveWithTimeoutAsync(ct).ConfigureAwait(false);
+            if (incoming is null)
+            {
+                await HandleConnectionInterruptionAsync(
+                    "CONNECTION_CLOSED",
+                    "Server đã đóng kết nối đột ngột trước khi hoàn tất truyền file.",
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            switch (incoming.Type)
+            {
+                case EngineMessageType.Data:
+                {
+                    if (incoming.Offset < 0 || incoming.Offset != metadata.DownloadedOffset)
+                    {
+                        await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Failed).ConfigureAwait(false);
+                        await FailTransferAsync(
+                            "OFFSET_MISMATCH",
+                            $"Offset gói DATA không khớp (nhận: {incoming.Offset}, kỳ vọng: {metadata.DownloadedOffset}).",
+                            preserveTempFiles: true).ConfigureAwait(false);
+                        return;
+                    }
+
+                    int chunkLength = incoming.Payload.Length;
+                    if (metadata.TotalBytes > 0 && metadata.DownloadedOffset + chunkLength > metadata.TotalBytes)
+                    {
+                        await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Failed).ConfigureAwait(false);
+                        await FailTransferAsync(
+                            "DATA_OVERFLOW",
+                            $"Dữ liệu nhận vượt quá kích thước khai báo ({metadata.DownloadedOffset + chunkLength} > {metadata.TotalBytes} bytes).",
+                            preserveTempFiles: true).ConfigureAwait(false);
+                        return;
+                    }
+
+                    FileStream partStream = ActivePartStream
+                        ?? throw new InvalidOperationException("Luồng ghi file tạm .part không ở trạng thái mở.");
+
+                    if (chunkLength > 0)
+                    {
+                        await partStream.WriteAsync(incoming.Payload, ct).ConfigureAwait(false);
+                        metadata.DownloadedOffset += chunkLength;
+                        bytesSinceLastMetaFlush += chunkLength;
+                        ReportProgressBytes(chunkLength);
+
+                        if (bytesSinceLastMetaFlush >= Config.MetadataFlushIntervalBytes)
+                        {
+                            await partStream.FlushAsync(ct).ConfigureAwait(false);
+                            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Downloading, ct)
+                                .ConfigureAwait(false);
+                            bytesSinceLastMetaFlush = 0;
+                        }
+                    }
+
+                    break;
+                }
+
+                case EngineMessageType.Done:
+                {
+                    if (!string.IsNullOrWhiteSpace(incoming.Sha256))
+                    {
+                        metadata.ExpectedSha256 = incoming.Sha256;
+                    }
+
+                    if (incoming.FileSize > 0 && metadata.TotalBytes == 0)
+                    {
+                        metadata.TotalBytes = incoming.FileSize;
+                        SpeedTracker.UpdateTotalBytes(incoming.FileSize);
+                    }
+
+                    await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+                    await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Verifying, ct)
+                        .ConfigureAwait(false);
+                    ReportProgressBytes(0, forceEmit: true);
+
+                    await OnTransferDataCompletedAsync(metadata, metaFilePath, incoming, ct)
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                case EngineMessageType.Error:
+                {
+                    bool preserveTemp = metadata.DownloadedOffset > 0 && File.Exists(metadata.TempPartPath);
+                    if (preserveTemp)
+                    {
+                        await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Failed).ConfigureAwait(false);
+                    }
+
+                    string errorCode = string.IsNullOrWhiteSpace(incoming.ErrorCode) ? "SERVER_ERROR" : incoming.ErrorCode;
+                    string errorMessage = string.IsNullOrWhiteSpace(incoming.Message)
+                        ? "Server trả về lỗi trong quá trình tải file."
+                        : incoming.Message;
+
+                    await FailTransferAsync(errorCode, errorMessage, preserveTemp).ConfigureAwait(false);
+                    return;
+                }
+
+                default:
+                {
+                    bool preserveTemp = metadata.DownloadedOffset > 0 && File.Exists(metadata.TempPartPath);
+                    if (preserveTemp)
+                    {
+                        await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Failed).ConfigureAwait(false);
+                    }
+
+                    await FailTransferAsync(
+                        "PROTOCOL_ERROR",
+                        $"Nhận được gói tin không mong đợi '{incoming.Type}' trong quá trình nhận DATA.",
+                        preserveTemp).ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Hook xử lý sau khi nhận gói DONE (đủ luồng DATA) — sẽ mở rộng xác thực SHA-256 hai phía & chốt file ở T3.6.
+    /// </summary>
+    protected virtual async Task OnTransferDataCompletedAsync(
+        DownloadMetadata metadata,
+        string metaFilePath,
+        EngineProtocolMessage doneMessage,
+        CancellationToken ct)
+    {
+        long expectedSize = doneMessage.FileSize > 0 ? doneMessage.FileSize : metadata.TotalBytes;
+        long actualSize = File.Exists(metadata.TempPartPath) ? new FileInfo(metadata.TempPartPath).Length : -1;
+
+        if (actualSize != expectedSize)
+        {
+            await FailTransferAsync(
+                "SIZE_MISMATCH",
+                $"Kích thước file tạm ({actualSize} bytes) không khớp kích thước kỳ vọng ({expectedSize} bytes).",
+                preserveTempFiles: true).ConfigureAwait(false);
+            return;
+        }
+
+        // Chưa chốt sang file đích trước khi có xác thực SHA-256 hai phía ở T3.6
+        TransitionStateAndNotify(
+            DownloadState.Verifying,
+            $"Đã nhận đủ {actualSize:N0} bytes vào file tạm .part, sẵn sàng xác thực SHA-256.");
+        EmitCurrentProgressSnapshot();
+    }
+
+    /// <summary>
+    /// Hook xử lý khi mất kết nối / recv timeout — ở T3.2 lưu .part/.meta và báo Failed;
+    /// ở T3.7 sẽ mở rộng tự nối lại (Reconnecting) qua Connection.TryReconnectAsync.
+    /// </summary>
+    protected virtual async Task HandleConnectionInterruptionAsync(
+        string errorCode,
+        string errorMessage,
+        CancellationToken ct)
+    {
+        bool preserveTemp = ActiveMetadata is not null && File.Exists(ActiveMetadata.TempPartPath);
+        if (preserveTemp)
+        {
+            await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Failed).ConfigureAwait(false);
+        }
+
+        await FailTransferAsync(errorCode, errorMessage, preserveTemp).ConfigureAwait(false);
+    }
+
+    protected async Task ConnectWithTimeoutAsync(string host, int port, CancellationToken ct)
+    {
+        using CancellationTokenSource timeoutCts = new(TimeSpan.FromMilliseconds(Config.ConnectTimeoutMs), _timeProvider);
+        using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+
+        try
+        {
+            await Connection.ConnectAsync(host, port, Config.ConnectTimeoutMs, linkedCts.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Hết thời gian kết nối tới Server {host}:{port} ({Config.ConnectTimeoutMs} ms).");
+        }
+    }
+
+    protected async Task<EngineProtocolMessage?> ReceiveWithTimeoutAsync(CancellationToken ct)
+    {
+        using CancellationTokenSource timeoutCts = new(TimeSpan.FromMilliseconds(Config.RecvTimeoutMs), _timeProvider);
+        using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+
+        try
+        {
+            return await Connection.ReceiveAsync(Config.RecvTimeoutMs, linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Quá thời gian chờ nhận dữ liệu từ Server ({Config.RecvTimeoutMs} ms).");
+        }
+    }
+
+    protected async Task PersistMetadataAsync(
+        DownloadMetadata metadata,
+        string metaFilePath,
+        DownloadState state,
+        CancellationToken ct = default)
+    {
+        metadata.LastState = state;
+        metadata.UpdatedAtUtc = DateTime.UtcNow;
+        await MetadataStore.SaveAsync(metaFilePath, metadata, ct).ConfigureAwait(false);
+    }
+
+    protected async Task SaveActiveProgressCheckpointSilentlyAsync(DownloadState state)
+    {
+        DownloadMetadata? metadata = ActiveMetadata;
+        string? metaPath = ActiveMetaFilePath;
+        if (metadata is null || string.IsNullOrWhiteSpace(metaPath))
+        {
+            return;
+        }
+
+        try
+        {
+            FileStream? stream = ActivePartStream;
+            if (stream is not null)
+            {
+                await stream.FlushAsync().ConfigureAwait(false);
+            }
+
+            await PersistMetadataAsync(metadata, metaPath, state).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Bỏ qua lỗi phụ khi đang ghi checkpoint trong luồng xử lý lỗi/hủy
+        }
+    }
+
+    protected async Task FailTransferAsync(string errorCode, string message, bool preserveTempFiles)
+    {
+        await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+        await DisconnectSilentlyAsync().ConfigureAwait(false);
+
+        TryTransitionStateAndNotify(DownloadState.Failed, message);
+        EmitCurrentProgressSnapshot();
+        RaiseErrorOccurred(errorCode, message, preserveTempFiles);
+    }
+
+    protected async Task DisconnectSilentlyAsync()
+    {
+        try
+        {
+            if (Connection.IsConnected)
+            {
+                await Connection.DisconnectAsync().ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Bỏ qua lỗi khi đóng kết nối đã ngắt
+        }
+    }
+
+    protected bool IsUserControlCancellation() =>
+        PendingControlAction is TransferControlAction.Pause or TransferControlAction.Stop or TransferControlAction.Dispose;
+
+    private sealed record HandshakeResult(
+        bool IsSuccess,
+        string SessionId,
+        EngineProtocolMessage? FileInfo,
+        string ErrorCode,
+        string ErrorMessage);
+
+    private async Task<HandshakeResult> ReceiveStartHandshakeAsync(CancellationToken ct)
+    {
+        string sessionId = string.Empty;
+
+        // Cho phép nhận tối đa 1 gói SESSION trước FILE_INFO, hoặc nhận thẳng FILE_INFO
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            EngineProtocolMessage? response = await ReceiveWithTimeoutAsync(ct).ConfigureAwait(false);
+            if (response is null)
+            {
+                return new HandshakeResult(
+                    false,
+                    sessionId,
+                    null,
+                    "CONNECTION_CLOSED",
+                    "Server đã đóng kết nối trước khi gửi thông tin file.");
+            }
+
+            switch (response.Type)
+            {
+                case EngineMessageType.Session:
+                    if (!string.IsNullOrWhiteSpace(response.SessionId))
+                    {
+                        sessionId = response.SessionId;
+                    }
+                    break;
+
+                case EngineMessageType.FileInfo:
+                    if (!string.IsNullOrWhiteSpace(response.SessionId))
+                    {
+                        sessionId = response.SessionId;
+                    }
+                    return new HandshakeResult(true, sessionId, response, string.Empty, string.Empty);
+
+                case EngineMessageType.Error:
+                    return new HandshakeResult(
+                        false,
+                        sessionId,
+                        null,
+                        string.IsNullOrWhiteSpace(response.ErrorCode) ? "SERVER_ERROR" : response.ErrorCode,
+                        string.IsNullOrWhiteSpace(response.Message) ? "Server từ chối yêu cầu tải file." : response.Message);
+
+                default:
+                    return new HandshakeResult(
+                        false,
+                        sessionId,
+                        null,
+                        "PROTOCOL_ERROR",
+                        $"Nhận được gói tin không mong đợi '{response.Type}' khi đang chờ FILE_INFO/SESSION.");
+            }
+        }
+
+        return new HandshakeResult(
+            false,
+            sessionId,
+            null,
+            "PROTOCOL_ERROR",
+            "Không nhận được gói FILE_INFO từ Server sau khi nhận SESSION.");
     }
 
     /// <summary>

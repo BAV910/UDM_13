@@ -3,7 +3,7 @@ namespace UDM13.Client.Engine.Contracts;
 /// <summary>
 /// Giao diện chính mà Client Download Engine (STT 3) cung cấp cho WinForms GUI (STT 5).
 /// </summary>
-public interface IDownloadManager : IAsyncDisposable
+public interface IDownloadManager : IAsyncDisposable, IDisposable
 {
     DownloadState CurrentState { get; }
     string? ActiveSessionId { get; }

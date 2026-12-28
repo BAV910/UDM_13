@@ -78,6 +78,9 @@ public class DownloadManager : IDownloadManager
         protected set => Volatile.Write(ref _activeSessionId, value);
     }
 
+    public IntegrityVerificationResult? LastVerificationResult { get; protected set; }
+    public string? LastCompletedFilePath { get; protected set; }
+
     public bool CanStart => !IsDisposed && StateMachine.CanStart;
     public bool CanPause => !IsDisposed && StateMachine.CanPause;
     public bool CanResume => !IsDisposed && StateMachine.CanResume;
@@ -398,6 +401,8 @@ public class DownloadManager : IDownloadManager
         ActiveMetaFilePath = null;
         ActiveSessionId = null;
         ActiveOverwriteResolver = resolveExistingFileAsync;
+        LastVerificationResult = null;
+        LastCompletedFilePath = null;
 
         try
         {
@@ -689,7 +694,13 @@ public class DownloadManager : IDownloadManager
     }
 
     /// <summary>
-    /// Hook xử lý sau khi nhận gói DONE (đủ luồng DATA) — sẽ mở rộng xác thực SHA-256 hai phía & chốt file ở T3.6.
+    /// Luồng hoàn tất & kiểm tra toàn vẹn SHA-256 hai phía (T3.6):
+    /// 1. Đảm bảo đã đóng FileStream .part và chuyển trạng thái Verifying.
+    /// 2. Tính SHA-256 dạng streaming của .part bằng IntegrityChecker (tối ưu RAM cho file lớn).
+    /// 3. Gửi VERIFY(sessionId, fileName, clientSize, clientSha256) để Server đối chiếu & ghi log kết quả.
+    /// 4. Xác thực khớp cả size & SHA-256 ở hai phía:
+    ///    - Khớp hoàn toàn: chốt file (kiểm tra chống ghi đè, đổi .part -> file đích, xóa .meta), chuyển Done.
+    ///    - Sai size/SHA-256 hoặc Server từ chối: không công nhận hoàn tất (không đổi tên), chuyển Failed.
     /// </summary>
     protected virtual async Task OnTransferDataCompletedAsync(
         DownloadMetadata metadata,
@@ -697,22 +708,191 @@ public class DownloadManager : IDownloadManager
         EngineProtocolMessage doneMessage,
         CancellationToken ct)
     {
-        long expectedSize = doneMessage.FileSize > 0 ? doneMessage.FileSize : metadata.TotalBytes;
-        long actualSize = File.Exists(metadata.TempPartPath) ? new FileInfo(metadata.TempPartPath).Length : -1;
+        await ReleaseActivePartStreamAsync().ConfigureAwait(false);
 
-        if (actualSize != expectedSize)
+        TransitionStateAndNotify(
+            DownloadState.Verifying,
+            $"Đã nhận xong dữ liệu, đang tính SHA-256 và xác thực toàn vẹn với Server cho '{metadata.RemoteFileName}'...");
+        EmitCurrentProgressSnapshot();
+
+        if (!File.Exists(metadata.TempPartPath))
         {
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
             await FailTransferAsync(
-                "SIZE_MISMATCH",
-                $"Kích thước file tạm ({actualSize} bytes) không khớp kích thước kỳ vọng ({expectedSize} bytes).",
+                "TEMP_PART_MISSING",
+                $"Không tìm thấy file tạm '{metadata.TempPartPath}' để kiểm tra toàn vẹn.",
+                preserveTempFiles: false).ConfigureAwait(false);
+            return;
+        }
+
+        // Tính kích thước và mã băm SHA-256 dạng streaming (an toàn cho file lớn, có hỗ trợ hủy)
+        FileHashInfo localHash = await IntegrityChecker.ComputeSha256Async(
+            metadata.TempPartPath,
+            bufferSize: Config.FileBufferSizeBytes,
+            ct: ct).ConfigureAwait(false);
+
+        // Luôn gửi VERIFY lên Server để phía Server (STT 2) xác nhận và ghi log kết quả (thành công/thất bại)
+        await Connection.SendAsync(
+            EngineProtocolMessage.CreateVerify(
+                metadata.SessionId,
+                metadata.RemoteFileName,
+                localHash.FileSizeBytes,
+                localHash.Sha256Hex),
+            ct).ConfigureAwait(false);
+
+        EngineProtocolMessage? verifyResp = await ReceiveWithTimeoutAsync(ct).ConfigureAwait(false);
+        if (verifyResp is null)
+        {
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
+            await FailTransferAsync(
+                "VERIFY_CONNECTION_CLOSED",
+                "Server đã đóng kết nối trước khi gửi kết quả xác thực VERIFY.",
                 preserveTempFiles: true).ConfigureAwait(false);
             return;
         }
 
-        // Chưa chốt sang file đích trước khi có xác thực SHA-256 hai phía ở T3.6
+        if (verifyResp.Type == EngineMessageType.Error)
+        {
+            string errCode = string.IsNullOrWhiteSpace(verifyResp.ErrorCode) ? "CHECKSUM_MISMATCH" : verifyResp.ErrorCode;
+            string errMsg = string.IsNullOrWhiteSpace(verifyResp.Message)
+                ? "Server từ chối xác nhận toàn vẹn dữ liệu."
+                : verifyResp.Message;
+
+            LastVerificationResult = new IntegrityVerificationResult(
+                IsValid: false,
+                SizeMatches: false,
+                ChecksumMatches: false,
+                ActualSizeBytes: localHash.FileSizeBytes,
+                ExpectedSizeBytes: doneMessage.FileSize > 0 ? doneMessage.FileSize : metadata.TotalBytes,
+                ActualSha256: localHash.Sha256Hex,
+                ExpectedSha256: metadata.ExpectedSha256 ?? string.Empty,
+                Message: errMsg);
+
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
+            await FailTransferAsync(errCode, errMsg, preserveTempFiles: true).ConfigureAwait(false);
+            return;
+        }
+
+        if (verifyResp.Type != EngineMessageType.Verify)
+        {
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
+            await FailTransferAsync(
+                "PROTOCOL_ERROR",
+                $"Nhận được gói tin không mong đợi '{verifyResp.Type}' khi đang chờ phản hồi VERIFY.",
+                preserveTempFiles: true).ConfigureAwait(false);
+            return;
+        }
+
+        long expectedSize = verifyResp.FileSize > 0
+            ? verifyResp.FileSize
+            : (doneMessage.FileSize > 0 ? doneMessage.FileSize : metadata.TotalBytes);
+
+        string expectedSha256 = !string.IsNullOrWhiteSpace(verifyResp.Sha256)
+            ? verifyResp.Sha256
+            : (metadata.ExpectedSha256 ?? string.Empty);
+
+        IntegrityVerificationResult verificationResult;
+        if (!string.IsNullOrWhiteSpace(expectedSha256))
+        {
+            IntegrityVerificationResult clientCheck = IntegrityChecker.CompareIntegrity(
+                localHash.FileSizeBytes,
+                expectedSize,
+                localHash.Sha256Hex,
+                expectedSha256);
+
+            bool overallValid = verifyResp.IsValid && clientCheck.IsValid;
+            string combinedMessage = overallValid
+                ? clientCheck.Message
+                : (!string.IsNullOrWhiteSpace(verifyResp.Message) && !verifyResp.IsValid
+                    ? $"{verifyResp.Message} ({clientCheck.Message})"
+                    : clientCheck.Message);
+
+            verificationResult = new IntegrityVerificationResult(
+                IsValid: overallValid,
+                SizeMatches: clientCheck.SizeMatches,
+                ChecksumMatches: verifyResp.IsValid && clientCheck.ChecksumMatches,
+                ActualSizeBytes: localHash.FileSizeBytes,
+                ExpectedSizeBytes: expectedSize,
+                ActualSha256: localHash.Sha256Hex,
+                ExpectedSha256: clientCheck.ExpectedSha256,
+                Message: combinedMessage);
+        }
+        else
+        {
+            bool sizeMatches = localHash.FileSizeBytes == expectedSize;
+            bool overallValid = verifyResp.IsValid && sizeMatches;
+            string message = overallValid
+                ? "Xác thực toàn vẹn hai phía thành công."
+                : (!sizeMatches
+                    ? $"Sai kích thước file (thực tế: {localHash.FileSizeBytes} bytes, kỳ vọng: {expectedSize} bytes)."
+                    : (string.IsNullOrWhiteSpace(verifyResp.Message)
+                        ? "Server xác nhận mã kiểm tra SHA-256 không khớp."
+                        : verifyResp.Message));
+
+            verificationResult = new IntegrityVerificationResult(
+                IsValid: overallValid,
+                SizeMatches: sizeMatches,
+                ChecksumMatches: verifyResp.IsValid,
+                ActualSizeBytes: localHash.FileSizeBytes,
+                ExpectedSizeBytes: expectedSize,
+                ActualSha256: localHash.Sha256Hex,
+                ExpectedSha256: string.Empty,
+                Message: message);
+        }
+
+        LastVerificationResult = verificationResult;
+
+        if (!verificationResult.IsValid)
+        {
+            string errorCode = !verificationResult.SizeMatches ? "SIZE_MISMATCH" : "CHECKSUM_MISMATCH";
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
+            await FailTransferAsync(errorCode, verificationResult.Message, preserveTempFiles: true).ConfigureAwait(false);
+            return;
+        }
+
+        // Chỉ đổi tên .part -> file đích và xóa .meta sau khi xác thực size & SHA-256 thành công ở cả 2 phía
+        DestinationResolutionResult finalizeResult;
+        try
+        {
+            finalizeResult = await FileHandler.FinalizePartFileAsync(
+                metadata.TempPartPath,
+                metadata.DestinationPath,
+                metadata.OverwriteConfirmed,
+                ActiveOverwriteResolver,
+                ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
+            await FailTransferAsync("OVERWRITE_NOT_CONFIRMED", ex.Message, preserveTempFiles: true).ConfigureAwait(false);
+            return;
+        }
+
+        if (!finalizeResult.IsApproved)
+        {
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Idle, ct).ConfigureAwait(false);
+            await DisconnectSilentlyAsync().ConfigureAwait(false);
+            ActiveSessionId = null;
+
+            TryTransitionStateAndNotify(
+                DownloadState.Idle,
+                "Đã xác thực SHA-256 thành công nhưng người dùng hủy ghi đè file đích (giữ nguyên file tạm).");
+            EmitCurrentProgressSnapshot();
+            return;
+        }
+
+        MetadataStore.DeleteMeta(metaFilePath);
+        await DisconnectSilentlyAsync().ConfigureAwait(false);
+
+        LastCompletedFilePath = finalizeResult.FinalDestinationPath;
+        ActiveSessionId = null;
+        ActiveMetadata = null;
+        ActiveMetaFilePath = null;
+        ActiveOverwriteResolver = null;
+
         TransitionStateAndNotify(
-            DownloadState.Verifying,
-            $"Đã nhận đủ {actualSize:N0} bytes vào file tạm .part, sẵn sàng xác thực SHA-256.");
+            DownloadState.Done,
+            $"Hoàn tất tải '{Path.GetFileName(finalizeResult.FinalDestinationPath)}' ({localHash.FileSizeBytes:N0} bytes, SHA-256: {localHash.Sha256Hex}).");
         EmitCurrentProgressSnapshot();
     }
 
@@ -974,6 +1154,9 @@ public class DownloadManager : IDownloadManager
         ResumableDownloadInfo? resumable,
         CancellationToken ct)
     {
+        LastVerificationResult = null;
+        LastCompletedFilePath = null;
+
         try
         {
             (DownloadMetadata? metadata, string? metaFilePath, string? loadErrorCode, string? loadErrorMessage) =

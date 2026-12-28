@@ -1,88 +1,164 @@
-
 using System;
-using System.IO;
-using System.Linq;
 using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+using UDM13.Shared.Protocol;
 
-namespace Server
+namespace UDM13.Server.Services
 {
     public class FileService
     {
-        private readonly string sharedFolder;
+        private readonly string _sharedFolder;
+        private readonly Validator _validator;
 
-        public FileService()
+        public FileService(string sharedFolder)
         {
-            sharedFolder = Path.Combine(
-                AppDomain.CurrentDomain.BaseDirectory,
-                "SharedFiles"
-            );
+            if (string.IsNullOrWhiteSpace(sharedFolder))
+                throw new ArgumentException("Thư mục chia sẻ không hợp lệ.");
 
-            Directory.CreateDirectory(sharedFolder);
+            _sharedFolder = Path.GetFullPath(sharedFolder);
+            _validator = new Validator();
+
+            // Nếu chưa có thư mục thì tự tạo
+            Directory.CreateDirectory(_sharedFolder);
         }
 
-        // Lay danh sach ten file tren Server
-        public List<string> GetFileList()
+        // Lấy danh sách file trong thư mục chia sẻ
+        public List<FileItemDto> GetFileList()
         {
-            string[] files = Directory.GetFiles(sharedFolder);
+            List<FileItemDto> files = new List<FileItemDto>();
 
-            return files
-                .Select(Path.GetFileName)
-                .OfType<string>()
-                .ToList();
-        }
+            string[] filePaths = Directory.GetFiles(
+                _sharedFolder,
+                "*",
+                SearchOption.TopDirectoryOnly);
 
-        // Kiem tra file co ton tai khong
-        public bool FileExists(string fileName)
-        {
-            if (string.IsNullOrWhiteSpace(fileName))
+            foreach (string filePath in filePaths)
             {
-                return false;
+                FileInfo info = new FileInfo(filePath);
+
+                FileItemDto file = new FileItemDto
+                {
+                    FileName = info.Name,
+                    FileSize = info.Length
+                };
+
+                files.Add(file);
             }
 
-            if (Path.GetFileName(fileName) != fileName)
-            {
-                return false;
-            }
-
-            string filePath = Path.Combine(sharedFolder, fileName);
-
-            return File.Exists(filePath);
+            return files;
         }
 
-        // Lay duong dan file
-        public string GetFilePath(string fileName)
+        // Lấy thông tin của một file
+        public FileInfo GetFileInfo(string fileName)
         {
-            if (!FileExists(fileName))
-            {
+            string filePath = GetSafeFilePath(fileName);
+
+            FileInfo info = new FileInfo(filePath);
+
+            if (!info.Exists)
                 throw new FileNotFoundException(
-                    "Khong tim thay file: " + fileName
-                );
-            }
+                    "Không tìm thấy file: " + fileName);
 
-            return Path.Combine(sharedFolder, fileName);
+            return info;
         }
 
-        // Lay kich thuoc file
-        public long GetFileSize(string fileName)
+        // Đọc một đoạn dữ liệu từ vị trí Offset
+        public async Task<byte[]> ReadFileChunkAsync(
+            string fileName,
+            long offset,
+            int chunkSize,
+            CancellationToken cancellationToken = default)
         {
-            string filePath = GetFilePath(fileName);
+            if (offset < 0)
+                throw new ArgumentException("Offset không được âm.");
 
-            FileInfo fileInfo = new FileInfo(filePath);
+            if (chunkSize <= 0 || chunkSize > 4 * 1024 * 1024)
+                throw new ArgumentException("ChunkSize không hợp lệ.");
 
-            return fileInfo.Length;
-        }
+            string filePath = GetSafeFilePath(fileName);
 
-        // Mo file de doc du lieu
-        public FileStream OpenFile(string fileName)
-        {
-            string filePath = GetFilePath(fileName);
-
-            return new FileStream(
+            using (FileStream stream = new FileStream(
                 filePath,
                 FileMode.Open,
                 FileAccess.Read,
-                FileShare.Read
-            );
+                FileShare.Read,
+                65536,
+                FileOptions.Asynchronous))
+            {
+                if (offset > stream.Length)
+                    throw new ArgumentException("Offset lớn hơn kích thước file.");
+
+                // Di chuyển đến vị trí cần đọc
+                stream.Position = offset;
+
+                // Tính số byte cần đọc
+                int bytesToRead = (int)Math.Min(
+                    chunkSize,
+                    stream.Length - offset);
+
+                byte[] buffer = new byte[bytesToRead];
+
+                if (bytesToRead > 0)
+                {
+                    await stream.ReadExactlyAsync(
+                        buffer,
+                        cancellationToken);
+                }
+
+                return buffer;
+            }
+        }
+
+        // Tính mã SHA-256 của file gốc
+        public async Task<string> CalculateSha256Async(
+            string fileName,
+            CancellationToken cancellationToken = default)
+        {
+            string filePath = GetSafeFilePath(fileName);
+
+            using (FileStream stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                65536,
+                FileOptions.Asynchronous))
+            {
+                byte[] hash = await SHA256.HashDataAsync(
+                    stream,
+                    cancellationToken);
+
+                return Convert.ToHexString(hash);
+            }
+        }
+
+        // Kiểm tra đường dẫn trước khi truy cập file
+        private string GetSafeFilePath(string fileName)
+        {
+            if (!_validator.IsValidFileName(fileName))
+                throw new UnauthorizedAccessException(
+                    "Tên file không hợp lệ.");
+
+            string filePath = Path.GetFullPath(
+                Path.Combine(_sharedFolder, fileName));
+
+            string folderPath = _sharedFolder.TrimEnd(
+                Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+
+            if (!filePath.StartsWith(
+                folderPath,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                throw new UnauthorizedAccessException(
+                    "Không được truy cập file bên ngoài thư mục chia sẻ.");
+            }
+
+            return filePath;
         }
     }
 }

@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using UDM13.Client.Engine.Config;
 using UDM13.Client.Engine.Contracts;
 using UDM13.Client.Engine.Integrity;
@@ -349,6 +350,74 @@ public class DownloadManager : IDownloadManager
         }
     }
 
+    private const int MaxConsecutiveZeroProgressReconnects = 3;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _pendingControlAction, (int)TransferControlAction.Dispose);
+        CancelActiveTransferLocked();
+
+        bool gateAcquired = false;
+        try
+        {
+            gateAcquired = _commandGate.Wait(TimeSpan.FromSeconds(2));
+
+            Task? runningTask = _activeTransferTask;
+            if (runningTask is { IsCompleted: false })
+            {
+                try
+                {
+                    runningTask.Wait(TimeSpan.FromSeconds(2));
+                }
+                catch
+                {
+                    // Tác vụ nền kết thúc bằng OperationCanceledException khi hủy
+                }
+            }
+
+            _activeTransferTask = null;
+            ReleaseActivePartStreamSync();
+            SaveActiveProgressCheckpointSync(DownloadState.Paused);
+            DisposeTransferCtsLocked();
+
+            try
+            {
+                ValueTask disposeConn = Connection.DisposeAsync();
+                if (!disposeConn.IsCompleted)
+                {
+                    disposeConn.AsTask().Wait(TimeSpan.FromSeconds(2));
+                }
+            }
+            catch
+            {
+                // Bỏ qua lỗi khi đóng socket trong quá trình giải phóng đồng bộ
+            }
+        }
+        finally
+        {
+            if (gateAcquired)
+            {
+                _commandGate.Release();
+            }
+
+            try
+            {
+                _commandGate.Dispose();
+            }
+            catch
+            {
+                // Bỏ qua nếu đang có luồng chờ đã thoát
+            }
+        }
+
+        GC.SuppressFinalize(this);
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
@@ -364,8 +433,21 @@ public class DownloadManager : IDownloadManager
             await AwaitActiveTransferSilentlyLocked().ConfigureAwait(false);
 
             await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+            if (ActiveMetadata is not null && StateMachine.CurrentState is DownloadState.Downloading or DownloadState.Reconnecting or DownloadState.Paused)
+            {
+                await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Paused).ConfigureAwait(false);
+            }
+
             DisposeTransferCtsLocked();
-            await Connection.DisposeAsync().ConfigureAwait(false);
+
+            try
+            {
+                await Connection.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Bỏ qua lỗi phụ khi đóng kết nối trong DisposeAsync
+            }
         }
         finally
         {
@@ -554,7 +636,8 @@ public class DownloadManager : IDownloadManager
     }
 
     /// <summary>
-    /// Vòng nhận tuần tự các gói DATA với recv timeout từ config, ghi vào .part và lưu .meta định kỳ.
+    /// Vòng nhận tuần tự các gói DATA với recv timeout từ config, ghi vào .part, lưu .meta định kỳ
+    /// và tự động phục hồi sau mất kết nối tạm thời (T3.7) mà không đệ quy sâu.
     /// Dùng chung cho cả Start (T3.2) và Resume (T3.4).
     /// </summary>
     protected async Task RunReceiveDataLoopAsync(
@@ -565,10 +648,14 @@ public class DownloadManager : IDownloadManager
     {
         long bytesSinceLastMetaFlush = 0;
         EngineProtocolMessage? pendingFirst = firstIncomingMessage;
+        int consecutiveZeroProgressReconnects = 0;
 
         while (!ct.IsCancellationRequested)
         {
             EngineProtocolMessage? incoming;
+            string? interruptionCode = null;
+            string? interruptionMessage = null;
+
             if (pendingFirst is not null)
             {
                 incoming = pendingFirst;
@@ -576,19 +663,60 @@ public class DownloadManager : IDownloadManager
             }
             else
             {
-                incoming = await ReceiveWithTimeoutAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    incoming = await ReceiveWithTimeoutAsync(ct).ConfigureAwait(false);
+                    if (incoming is null)
+                    {
+                        interruptionCode = "CONNECTION_CLOSED";
+                        interruptionMessage = "Server đã đóng kết nối đột ngột trước khi hoàn tất truyền file.";
+                    }
+                }
+                catch (TimeoutException ex) when (!ct.IsCancellationRequested)
+                {
+                    incoming = null;
+                    interruptionCode = "RECV_TIMEOUT";
+                    interruptionMessage = ex.Message;
+                }
+                catch (Exception ex) when (IsRecoverableNetworkException(ex, ct))
+                {
+                    incoming = null;
+                    interruptionCode = "IO_OR_NETWORK_ERROR";
+                    interruptionMessage = ex.Message;
+                }
             }
 
-            if (incoming is null)
+            if (interruptionCode is not null)
             {
-                await HandleConnectionInterruptionAsync(
-                    "CONNECTION_CLOSED",
-                    "Server đã đóng kết nối đột ngột trước khi hoàn tất truyền file.",
+                consecutiveZeroProgressReconnects++;
+                if (consecutiveZeroProgressReconnects > MaxConsecutiveZeroProgressReconnects)
+                {
+                    await SaveActiveProgressCheckpointSilentlyAsync(DownloadState.Failed).ConfigureAwait(false);
+                    await FailTransferAsync(
+                        interruptionCode,
+                        $"{interruptionMessage} Kết nối bị ngắt liên tiếp {MaxConsecutiveZeroProgressReconnects} lần không nhận thêm được dữ liệu (giữ nguyên .part và .meta).",
+                        preserveTempFiles: true).ConfigureAwait(false);
+                    return;
+                }
+
+                ReconnectRecoveryResult recovery = await TryRecoverAndResumeInPlaceAsync(
+                    metadata,
+                    metaFilePath,
+                    interruptionCode,
+                    interruptionMessage!,
                     ct).ConfigureAwait(false);
-                return;
+
+                if (!recovery.IsRecovered)
+                {
+                    return;
+                }
+
+                pendingFirst = recovery.FirstIncomingMessage;
+                bytesSinceLastMetaFlush = 0;
+                continue;
             }
 
-            switch (incoming.Type)
+            switch (incoming!.Type)
             {
                 case EngineMessageType.Data:
                 {
@@ -621,6 +749,7 @@ public class DownloadManager : IDownloadManager
                         await partStream.WriteAsync(incoming.Payload, ct).ConfigureAwait(false);
                         metadata.DownloadedOffset += chunkLength;
                         bytesSinceLastMetaFlush += chunkLength;
+                        consecutiveZeroProgressReconnects = 0;
                         ReportProgressBytes(chunkLength);
 
                         if (bytesSinceLastMetaFlush >= Config.MetadataFlushIntervalBytes)
@@ -896,9 +1025,174 @@ public class DownloadManager : IDownloadManager
         EmitCurrentProgressSnapshot();
     }
 
+    protected sealed record ReconnectRecoveryResult(
+        bool IsRecovered,
+        EngineProtocolMessage? FirstIncomingMessage = null);
+
     /// <summary>
-    /// Hook xử lý khi mất kết nối / recv timeout — ở T3.2 lưu .part/.meta và báo Failed;
-    /// ở T3.7 sẽ mở rộng tự nối lại (Reconnecting) qua Connection.TryReconnectAsync.
+    /// Phục hồi sau mất kết nối / recv timeout trong khi đang Downloading (T3.7):
+    /// 1. Flush & đóng .part, đối chiếu offset và lưu .meta ngay lập tức để không mất byte nào.
+    /// 2. Chuyển trạng thái Reconnecting và phối hợp Connection.TryReconnectAsync trong thời hạn cấu hình.
+    /// 3. Nếu nối lại thành công -> tự gửi RESUME (hoặc fallback START từ safeOffset), mở lại .part tại Seek(safeOffset) và chuyển Downloading.
+    /// 4. Nếu quá hạn nối lại -> giữ nguyên .part và .meta, chuyển Failed và báo lỗi rõ ràng.
+    /// </summary>
+    protected virtual async Task<ReconnectRecoveryResult> TryRecoverAndResumeInPlaceAsync(
+        DownloadMetadata metadata,
+        string metaFilePath,
+        string errorCode,
+        string errorMessage,
+        CancellationToken ct)
+    {
+        // Bước 1: Giải phóng luồng ghi .part, chuẩn hóa offset và lưu .meta ngay
+        await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+
+        long safeOffset = MetadataStore.ReconcileSafeOffset(metadata);
+        metadata.DownloadedOffset = safeOffset;
+        await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Reconnecting, ct).ConfigureAwait(false);
+        await DisconnectSilentlyAsync().ConfigureAwait(false);
+
+        // Bước 2: Chuyển sang Reconnecting và gọi Connection.TryReconnectAsync trong thời hạn cấu hình
+        TryTransitionStateAndNotify(
+            DownloadState.Reconnecting,
+            $"Mất kết nối ({errorMessage}). Đang tự nối lại tối đa {Config.ReconnectMaxDurationSeconds}s (mỗi {Config.ReconnectIntervalSeconds}s)...");
+        SpeedTracker.Reset(metadata.RemoteFileName, safeOffset, metadata.TotalBytes);
+        EmitCurrentProgressSnapshot();
+
+        bool reconnected;
+        try
+        {
+            reconnected = await Connection.TryReconnectAsync(
+                metadata.ServerHost,
+                metadata.ServerPort,
+                Config.ReconnectMaxDurationSeconds,
+                Config.ReconnectIntervalSeconds,
+                onRetryAttempt: null,
+                ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Người dùng bấm Pause / Stop / Dispose trong lúc đang Reconnecting -> để luồng hủy xử lý
+            throw;
+        }
+        catch
+        {
+            reconnected = false;
+        }
+
+        if (!reconnected)
+        {
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
+            await FailTransferAsync(
+                errorCode,
+                $"{errorMessage} Không thể kết nối lại sau thời gian quy định ({Config.ReconnectMaxDurationSeconds} giây). Đã giữ lại .part và .meta tại offset {safeOffset:N0} bytes.",
+                preserveTempFiles: true).ConfigureAwait(false);
+            return new ReconnectRecoveryResult(false);
+        }
+
+        // Bước 3: Nối lại thành công -> gửi RESUME từ đúng safeOffset (tự fallback START(safeOffset) nếu session hết TTL)
+        try
+        {
+            await Connection.SendAsync(
+                EngineProtocolMessage.CreateResume(metadata.SessionId, metadata.RemoteFileName, safeOffset),
+                ct).ConfigureAwait(false);
+
+            ResumeHandshakeResult handshake = await ReceiveResumeHandshakeAsync(metadata.SessionId, ct)
+                .ConfigureAwait(false);
+
+            if (!handshake.IsSuccess && IsSessionExpiredError(handshake.ErrorCode))
+            {
+                if (!Connection.IsConnected)
+                {
+                    await ConnectWithTimeoutAsync(metadata.ServerHost, metadata.ServerPort, ct).ConfigureAwait(false);
+                }
+
+                await Connection.SendAsync(
+                    EngineProtocolMessage.CreateStart(metadata.RemoteFileName, safeOffset),
+                    ct).ConfigureAwait(false);
+
+                HandshakeResult fallback = await ReceiveStartHandshakeAsync(ct).ConfigureAwait(false);
+                handshake = new ResumeHandshakeResult(
+                    fallback.IsSuccess,
+                    fallback.SessionId,
+                    fallback.FileInfo,
+                    FirstDataOrDoneMessage: null,
+                    fallback.ErrorCode,
+                    fallback.ErrorMessage);
+            }
+
+            if (!handshake.IsSuccess)
+            {
+                await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
+                await FailTransferAsync(
+                    handshake.ErrorCode,
+                    $"Đã nối lại kết nối nhưng Server từ chối tiếp tục phiên: {handshake.ErrorMessage}",
+                    preserveTempFiles: true).ConfigureAwait(false);
+                return new ReconnectRecoveryResult(false);
+            }
+
+            if (!string.IsNullOrWhiteSpace(handshake.SessionId))
+            {
+                metadata.SessionId = handshake.SessionId;
+                ActiveSessionId = handshake.SessionId;
+            }
+
+            if (handshake.FileInfo is not null)
+            {
+                if (metadata.TotalBytes > 0
+                    && handshake.FileInfo.FileSize > 0
+                    && handshake.FileInfo.FileSize != metadata.TotalBytes)
+                {
+                    await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
+                    await FailTransferAsync(
+                        "FILE_CHANGED_ON_SERVER",
+                        $"File trên Server đã thay đổi kích thước sau khi nối lại (cũ: {metadata.TotalBytes:N0}, mới: {handshake.FileInfo.FileSize:N0}).",
+                        preserveTempFiles: true).ConfigureAwait(false);
+                    return new ReconnectRecoveryResult(false);
+                }
+
+                if (!string.IsNullOrWhiteSpace(handshake.FileInfo.Sha256))
+                {
+                    metadata.ExpectedSha256 = handshake.FileInfo.Sha256;
+                }
+            }
+
+            FileStream reopenedStream = FileHandler.OpenPartStreamForWrite(
+                metadata.TempPartPath,
+                offset: safeOffset,
+                bufferSize: Config.FileBufferSizeBytes);
+            SetActivePartStream(reopenedStream);
+
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Downloading, ct).ConfigureAwait(false);
+
+            SpeedTracker.Reset(metadata.RemoteFileName, safeOffset, metadata.TotalBytes);
+            TransitionStateAndNotify(
+                DownloadState.Downloading,
+                $"Đã nối lại thành công, tiếp tục tải '{metadata.RemoteFileName}' từ offset {safeOffset:N0} bytes...");
+            ReportProgressBytes(0, forceEmit: true);
+
+            return new ReconnectRecoveryResult(true, handshake.FirstDataOrDoneMessage);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await ReleaseActivePartStreamAsync().ConfigureAwait(false);
+            await PersistMetadataAsync(metadata, metaFilePath, DownloadState.Failed, ct).ConfigureAwait(false);
+            await FailTransferAsync(
+                ex is TimeoutException ? "RECV_TIMEOUT" : "RECONNECT_RESUME_ERROR",
+                $"Đã nối lại socket nhưng không thể tiếp tục phiên tải: {ex.Message}",
+                preserveTempFiles: true).ConfigureAwait(false);
+            return new ReconnectRecoveryResult(false);
+        }
+    }
+
+    private static bool IsRecoverableNetworkException(Exception ex, CancellationToken ct) =>
+        !ct.IsCancellationRequested && ex is IOException or SocketException;
+
+    /// <summary>
+    /// Hook xử lý lỗi kết nối xảy ra ngoài vòng DATA (ví dụ lúc Connecting hoặc Verifying).
     /// </summary>
     protected virtual async Task HandleConnectionInterruptionAsync(
         string errorCode,
@@ -1631,6 +1925,48 @@ public class DownloadManager : IDownloadManager
         finally
         {
             await stream.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private void ReleaseActivePartStreamSync()
+    {
+        FileStream? stream = Interlocked.Exchange(ref _activePartStream, null);
+        if (stream is null)
+        {
+            return;
+        }
+
+        try
+        {
+            stream.Flush(flushToDisk: true);
+        }
+        catch
+        {
+            // Bỏ qua lỗi flush khi đóng ứng dụng đột ngột
+        }
+        finally
+        {
+            stream.Dispose();
+        }
+    }
+
+    private void SaveActiveProgressCheckpointSync(DownloadState state)
+    {
+        DownloadMetadata? metadata = ActiveMetadata;
+        string? metaPath = ActiveMetaFilePath;
+        if (metadata is null || string.IsNullOrWhiteSpace(metaPath) || !File.Exists(metadata.TempPartPath))
+        {
+            return;
+        }
+
+        try
+        {
+            metadata.DownloadedOffset = MetadataStore.ReconcileSafeOffset(metadata);
+            PersistMetadataAsync(metadata, metaPath, state).GetAwaiter().GetResult();
+        }
+        catch
+        {
+            // Bỏ qua lỗi phụ khi đang giải phóng đồng bộ
         }
     }
 

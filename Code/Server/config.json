@@ -1,0 +1,7 @@
+{
+  "Port": 9000,
+  "SharedFolder": "SharedFiles",
+  "ChunkSize": 65536,
+  "SessionTtlSeconds": 120,
+  "RecvTimeoutMs": 10000
+}
